@@ -152,3 +152,412 @@ $$;
 
 COMMENT ON FUNCTION @extschema@._validate_interval(text, text) IS
     'Валидирует partition_interval для данного partition_type. Возвращает нормализованный текст.';
+
+-- ============================================================================
+-- Этап 3: create_parent — регистрация партиционированной таблицы
+-- ============================================================================
+
+-- ----------------------------------------------------------------------------
+-- _check_parent_table(text) → void
+-- Проверяет, что p_parent существует, партиционирован и стратегией RANGE.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._check_parent_table(p_parent text)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_parts text[];
+    v_schema name;
+    v_table name;
+    v_is_partitioned boolean;
+    v_partstrat  char;
+BEGIN
+    -- Разбираем 'schema.table'
+    SELECT * INTO v_schema, v_table FROM @extschema@._parse_parent_table(p_parent);
+
+    -- Существует ли relation и партиционирован ли он
+    SELECT EXISTS(
+        SELECT 1
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relname = v_table
+          AND n.nspname = v_schema
+    ) INTO v_is_partitioned;
+
+    IF NOT v_is_partitioned THEN
+        RAISE EXCEPTION 'Таблица не найдена: %', p_parent
+            USING ERRCODE = '42P01';  -- undefined_table
+    END IF;
+
+    -- Это PARTITION BY RANGE?
+    SELECT pt.partstrat
+    INTO v_partstrat
+    FROM pg_partitioned_table pt
+    JOIN pg_class c ON c.oid = pt.partrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relname = v_table
+      AND n.nspname = v_schema;
+
+    IF v_partstrat IS NULL THEN
+        RAISE EXCEPTION 'Таблица % не является партиционированной', p_parent
+            USING ERRCODE = '42809';  -- wrong_object_type
+    END IF;
+
+    IF v_partstrat <> 'r' THEN
+        RAISE EXCEPTION 'Поддерживается только PARTITION BY RANGE, таблица % использует стратегию %',
+            p_parent, v_partstrat
+            USING ERRCODE = '0A000';  -- feature_not_supported
+    END IF;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._check_parent_table(text) IS
+    'Проверяет, что таблица существует и PARTITION BY RANGE.';
+
+-- ----------------------------------------------------------------------------
+-- _check_control_column(name, name, text, text) → void
+-- Проверяет существование контрольной колонки и совместимость типа с p_type.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._check_control_column(
+    p_schema name,
+    p_table  name,
+    p_control text,
+    p_type   text
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_data_type text;
+    v_datetime_types text[] := ARRAY['date', 'timestamp without time zone', 'timestamp with time zone'];
+    v_int_types     text[] := ARRAY['smallint', 'integer', 'bigint'];
+BEGIN
+    SELECT data_type
+    INTO v_data_type
+    FROM information_schema.columns
+    WHERE table_schema = p_schema
+      AND table_name   = p_table
+      AND column_name  = p_control;
+
+    IF v_data_type IS NULL THEN
+        RAISE EXCEPTION 'Контрольная колонка % не найдена в %.%', p_control, p_schema, p_table
+            USING ERRCODE = '42703';  -- undefined_column
+    END IF;
+
+    IF p_type = 'range' THEN
+        IF v_data_type <> ALL(v_datetime_types) THEN
+            RAISE EXCEPTION 'Для range-партиционирования контрольная колонка должна быть date/timestamp; получено %',
+                v_data_type
+                USING ERRCODE = '42804';  -- datatype_mismatch
+        END IF;
+    ELSIF p_type = 'int' THEN
+        IF v_data_type <> ALL(v_int_types) THEN
+            RAISE EXCEPTION 'Для int-партиционирования контрольная колонка должна быть целочисленной; получено %',
+                v_data_type
+                USING ERRCODE = '42804';
+        END IF;
+    END IF;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._check_control_column(name, name, text, text) IS
+    'Проверяет существование контрольной колонки и совместимость её типа с типом партиционирования.';
+
+-- ----------------------------------------------------------------------------
+-- _register_config(...) → void
+-- Вставляет строку в part_config; при дубликате (PK) — ошибка.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._register_config(
+    p_parent_table      text,
+    p_control           text,
+    p_type              text,
+    p_interval          text,
+    p_premake_future    integer,
+    p_premake_past      integer,
+    p_datetime_string   text,
+    p_template          text,
+    p_int_start         bigint
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_existing int;
+BEGIN
+    -- Проверяем дубликат заранее, чтобы выдать понятное сообщение
+    SELECT count(*) INTO v_existing
+    FROM @extschema@.part_config
+    WHERE parent_table = p_parent_table;
+
+    IF v_existing > 0 THEN
+        RAISE EXCEPTION 'Таблица % уже зарегистрирована в part_config', p_parent_table
+            USING ERRCODE = '23505';  -- unique_violation
+    END IF;
+
+    INSERT INTO @extschema@.part_config (
+        parent_table, control, partition_type, partition_interval,
+        premake_future, premake_past, datetime_string, template_table, int_start
+    )
+    VALUES (
+        p_parent_table, p_control, p_type, p_interval,
+        p_premake_future, p_premake_past, p_datetime_string, p_template, p_int_start
+    );
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._register_config(text, text, text, text, integer, integer, text, text, bigint) IS
+    'Вставляет строку конфигурации в part_config; отвергает дубликат.';
+
+-- ----------------------------------------------------------------------------
+-- _create_default_partition(name, name) → void
+-- Создаёт DEFAULT-партицию <parent>_default, если её ещё нет.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._create_default_partition(
+    p_schema name,
+    p_table  name
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_parent_oid regclass := format('%I.%I', p_schema, p_table)::regclass;
+    v_part_name  text := format('%I', p_table || '_default');
+    v_full_name  text := format('%I.%I', p_schema, p_table || '_default');
+    v_exists     boolean;
+BEGIN
+    -- Уже существует DEFAULT-партиция у этого родителя?
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_inherits i
+        JOIN pg_class c ON c.oid = i.inhrelid
+        JOIN pg_class parent ON parent.oid = i.inhparent
+        WHERE i.inhparent = v_parent_oid
+          AND c.relname = p_table || '_default'
+    ) INTO v_exists;
+
+    IF v_exists THEN
+        RETURN;  -- уже есть — пропускаем
+    END IF;
+
+    EXECUTE format(
+        'CREATE TABLE %s PARTITION OF %s DEFAULT',
+        v_full_name,
+        format('%I.%I', p_schema, p_table)
+    );
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._create_default_partition(name, name) IS
+    'Создаёт DEFAULT-партицию <parent>_default, если её ещё нет.';
+
+-- ----------------------------------------------------------------------------
+-- _get_time_anchor(text) → timestamptz
+-- Вычисляет якорь окна для range: date_trunc по интервалу от now().
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._get_time_anchor(p_interval interval)
+RETURNS timestamptz
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_sec double precision;
+    v_trunc_unit text;
+BEGIN
+    -- Определяем единицу для date_trunc по первой компоненте интервала
+    v_sec := extract(epoch FROM p_interval);
+
+    IF p_interval = interval '1 year' THEN
+        v_trunc_unit := 'year';
+    ELSIF p_interval = interval '1 month' THEN
+        v_trunc_unit := 'month';
+    ELSIF p_interval = interval '1 week' THEN
+        v_trunc_unit := 'week';
+    ELSIF p_interval = interval '1 day' OR v_sec = 86400 THEN
+        v_trunc_unit := 'day';
+    ELSIF p_interval = interval '1 hour' OR v_sec = 3600 THEN
+        v_trunc_unit := 'hour';
+    ELSE
+        -- Произвольный интервал — округляем до дня
+        v_trunc_unit := 'day';
+    END IF;
+
+    RETURN date_trunc(v_trunc_unit, now());
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._get_time_anchor(interval) IS
+    'Якорь окна для range: date_trunc по интервалу от now().';
+
+-- ----------------------------------------------------------------------------
+-- _generate_partition_name(text, timestamptz, text) → text
+-- Формирует имя партиции: <table>_<to_char(range_start, fmt)>'.
+-- Если формат NULL — выбираем по умолчанию (YYYY_MM для month, YYYY_MM_DD для day).
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._generate_partition_name(
+    p_table   text,
+    p_start   timestamptz,
+    p_fmt     text
+)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+    v_fmt text := p_fmt;
+BEGIN
+    IF v_fmt IS NULL THEN
+        v_fmt := 'YYYY_MM_DD';
+    END IF;
+    RETURN p_table || '_' || to_char(p_start AT TIME ZONE 'UTC', v_fmt);
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._generate_partition_name(text, timestamptz, text) IS
+    'Формирует имя партиции <table>_<to_char(range_start, fmt)>.';
+
+-- ----------------------------------------------------------------------------
+-- _create_single_partition(name, name, text, timestamptz, timestamptz, text) → void
+-- Безопасное создание партиции через ATTACH + CHECK паттерн:
+--   1. CREATE TABLE ... (LIKE parent INCLUDING ALL)
+--   2. ADD CONSTRAINT CHECK (col >= lo AND col < hi)
+--   3. ATTACH PARTITION ... FOR VALUES FROM (lo) TO (hi)
+--   4. DROP CONSTRAINT
+-- Идемпотентно: если партиция с таким именем уже прикреплена — no-op.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._create_single_partition(
+    p_schema  name,
+    p_table   name,
+    p_control text,
+    p_start   timestamptz,
+    p_end     timestamptz,
+    p_fmt     text
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_parent_oid  regclass := format('%I.%I', p_schema, p_table)::regclass;
+    v_part_table  text;
+    v_part_full   text;
+    v_chk_name    text;
+    v_part_oid    oid;
+BEGIN
+    v_part_table := @extschema@._generate_partition_name(p_table, p_start, p_fmt);
+    v_part_full  := format('%I.%I', p_schema, v_part_table);
+    v_chk_name   := 'tmp_chk_' || v_part_table;
+
+    -- OID потенциально существующей таблицы с таким именем (или NULL)
+    SELECT c.oid
+    INTO v_part_oid
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relname = v_part_table
+      AND n.nspname = p_schema;
+
+    -- Уже прикреплена как партиция родителя? (идемпотентность)
+    IF v_part_oid IS NOT NULL AND EXISTS (
+        SELECT 1 FROM pg_inherits
+        WHERE inhparent = v_parent_oid AND inhrelid = v_part_oid
+    ) THEN
+        RETURN;
+    END IF;
+
+    IF v_part_oid IS NULL THEN
+        -- 1. Создаём standalone-таблицу как LIKE parent INCLUDING ALL
+        EXECUTE format(
+            'CREATE TABLE %s (LIKE %I.%I INCLUDING ALL)',
+            v_part_full, p_schema, p_table
+        );
+    END IF;
+
+    -- 2. Добавляем временный CHECK на диапазон (нужен для ATTACH без full scan)
+    EXECUTE format(
+        'ALTER TABLE %s ADD CONSTRAINT %I CHECK (%I >= %L AND %I < %L) NOT VALID',
+        v_part_full, v_chk_name, p_control, p_start, p_control, p_end
+    );
+
+    -- 3. ATTACH к родителю
+    EXECUTE format(
+        'ALTER TABLE %I.%I ATTACH PARTITION %s FOR VALUES FROM (%L) TO (%L)',
+        p_schema, p_table, v_part_full, p_start, p_end
+    );
+
+    -- 4. Убираем временный CHECK (ATTACH оставил своё partition constraint)
+    EXECUTE format(
+        'ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I',
+        v_part_full, v_chk_name
+    );
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._create_single_partition(name, name, text, timestamptz, timestamptz, text) IS
+    'Безопасное создание партиции через ATTACH + временный CHECK (без full scan DEFAULT).';
+
+-- ----------------------------------------------------------------------------
+-- create_parent(text, text, text, text, ...) → void
+-- Публичная точка входа: регистрирует партиционированную таблицу в partman-lite,
+-- создаёт DEFAULT-партицию и начальное окно партиций.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@.create_parent(
+    p_parent          text,
+    p_control         text,
+    p_type            text,
+    p_interval        text,
+    p_premake_future  integer  DEFAULT 4,
+    p_premake_past    integer  DEFAULT 1,
+    p_datetime_string text    DEFAULT NULL,
+    p_template        text    DEFAULT NULL,
+    p_int_start       bigint  DEFAULT 0
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_schema     name;
+    v_table      name;
+    v_interval   interval;   -- для range
+    v_norm_interval text;
+    v_anchor     timestamptz;
+    v_fmt        text;
+    v_start      timestamptz;
+    v_end        timestamptz;
+    v_offset     integer;
+BEGIN
+    -- Валидация
+    PERFORM @extschema@._check_parent_table(p_parent);
+    SELECT * INTO v_schema, v_table FROM @extschema@._parse_parent_table(p_parent);
+    PERFORM @extschema@._check_control_column(v_schema, v_table, p_control, p_type);
+    v_norm_interval := @extschema@._validate_interval(p_interval, p_type);
+
+    -- Регистрируем конфигурацию
+    PERFORM @extschema@._register_config(
+        p_parent, p_control, p_type, v_norm_interval,
+        p_premake_future, p_premake_past, p_datetime_string, p_template, p_int_start
+    );
+
+    -- На этом этапе поддерживается только range; int — отдельный change.
+    IF p_type <> 'range' THEN
+        RAISE EXCEPTION 'Int-партиционирование поддерживается в отдельном change (получено тип: %)', p_type
+            USING ERRCODE = '0A000';
+    END IF;
+
+    -- Создаём DEFAULT-партицию
+    PERFORM @extschema@._create_default_partition(v_schema, v_table);
+
+    -- Создаём окно партиций (range)
+    v_interval := v_norm_interval::interval;
+    v_anchor   := @extschema@._get_time_anchor(v_interval);
+    v_fmt      := COALESCE(p_datetime_string, 'YYYY_MM_DD');
+
+    -- От premake_past назад до premake_future вперёд
+    FOR v_offset IN -p_premake_past .. p_premake_future LOOP
+        v_start := v_anchor + (v_offset     ) * v_interval;
+        v_end   := v_anchor + (v_offset + 1 ) * v_interval;
+        PERFORM @extschema@._create_single_partition(
+            v_schema, v_table, p_control, v_start, v_end, v_fmt
+        );
+    END LOOP;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@.create_parent(text, text, text, text, integer, integer, text, text, bigint) IS
+    'Регистрирует партиционированную таблицу: валидация, конфиг, DEFAULT-партиция, окно партиций.';
