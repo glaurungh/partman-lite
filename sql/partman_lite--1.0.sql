@@ -920,3 +920,286 @@ $$;
 COMMENT ON FUNCTION @extschema@.premake_partitions(text) IS
     'Дозаполняет окно партиций вокруг текущего якоря по настройкам part_config (range).';
 
+-- ============================================================================
+-- Этап 6: run_maintenance + retention
+-- ============================================================================
+
+-- ----------------------------------------------------------------------------
+-- _partition_bounds(regclass) → TABLE(part_name text, range_end text)
+-- Для каждой дочерней таблицы (партиции) родителя возвращает имя и текстовую
+-- верхнюю границу диапазона, извлечённую из relpartbound. Для DEFAULT-партиции
+-- и партиций с MINVALUE/MAXVALUE (без числовой/датной верхней границы)
+-- range_end = NULL. Формат relpartbound (pg_get_expr):
+--   FOR VALUES FROM ('...') TO ('...')   — обычная партиция
+--   DEFAULT                              — DEFAULT-партиция (нет TO)
+--   ... TO (MAXVALUE)                    — нет верхней границы → NULL
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._partition_bounds(p_parent_oid regclass)
+RETURNS TABLE (part_name text, range_end text)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_expr text;
+    v_match text[];
+BEGIN
+    FOR part_name, v_expr IN
+        SELECT c.relname, pg_get_expr(c.relpartbound, c.oid)
+        FROM pg_inherits i
+        JOIN pg_class c ON c.oid = i.inhrelid
+        WHERE i.inhparent = p_parent_oid
+        ORDER BY c.relname
+    LOOP
+        v_match := regexp_match(v_expr, ' TO \(''([^'']*)''\)');
+        -- Нет ' TO ('...')' (DEFAULT) или внутри MAXVALUE → NULL
+        range_end := v_match[1];
+        RETURN NEXT;
+    END LOOP;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._partition_bounds(regclass) IS
+    'Имя и текстовая верхняя граница для каждой партиции родителя; NULL для DEFAULT/MAXVALUE.';
+
+-- ----------------------------------------------------------------------------
+-- _list_partitions_le(text, timestamptz) → TABLE(part_name text)
+-- Имена партиций родителя, чья верхняя граница (range_end) не превышает порога
+-- p_cutoff. DEFAULT-партиция никогда не возвращается (её range_end = NULL).
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._list_partitions_le(
+    p_parent text,
+    p_cutoff timestamptz
+)
+RETURNS TABLE (part_name text)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RETURN QUERY
+    SELECT b.part_name
+    FROM @extschema@._partition_bounds(p_parent::regclass) b
+    WHERE b.range_end IS NOT NULL
+      AND b.range_end::timestamptz <= p_cutoff;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._list_partitions_le(text, timestamptz) IS
+    'Партиции родителя с range_end <= cutoff (range); DEFAULT исключается.';
+
+-- ----------------------------------------------------------------------------
+-- _list_partitions_le(text, bigint) → TABLE(part_name text)
+-- Перегрузка для int-партиционирования: числовая верхняя граница <= cutoff.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._list_partitions_le(
+    p_parent text,
+    p_cutoff bigint
+)
+RETURNS TABLE (part_name text)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RETURN QUERY
+    SELECT b.part_name
+    FROM @extschema@._partition_bounds(p_parent::regclass) b
+    WHERE b.range_end IS NOT NULL
+      AND b.range_end::bigint <= p_cutoff;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._list_partitions_le(text, bigint) IS
+    'Int-партиции родителя с range_end <= cutoff (int); DEFAULT исключается.';
+
+-- ----------------------------------------------------------------------------
+-- _dispose_partition(text, text, text) → void
+-- Выбытие одной партиции согласно режиму:
+--   'drop'   → DROP TABLE (таблица удаляется вместе с данными)
+--   'detach' → DETACH PARTITION (таблица остаётся standalone, данные сохранены)
+--   'none'   → невозможный путь (отсечён в _apply_retention); защита от
+--              неизвестного режима — RAISE EXCEPTION.
+-- Все идентификаторы экранируются через format('%I').
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._dispose_partition(
+    p_parent    text,
+    p_part_name text,
+    p_mode      text
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_schema name;
+    v_parent name;
+BEGIN
+    SELECT * INTO v_schema, v_parent FROM @extschema@._parse_parent_table(p_parent);
+
+    IF p_mode = 'drop' THEN
+        EXECUTE format('DROP TABLE %I.%I', v_schema, p_part_name);
+
+    ELSIF p_mode = 'detach' THEN
+        EXECUTE format('ALTER TABLE %I.%I DETACH PARTITION %I.%I',
+                       v_schema, v_parent, v_schema, p_part_name);
+
+    ELSIF p_mode = 'none' THEN
+        -- Должно быть отсечено ранним RETURN в _apply_retention; если мы здесь —
+        -- это ошибка вызывающей стороны.
+        RAISE EXCEPTION '_dispose_partition вызван с режимом none для %.%', v_schema, p_part_name
+            USING ERRCODE = '55000';  -- object_not_in_prerequisite_state
+
+    ELSE
+        RAISE EXCEPTION 'Неизвестный режим retention: %', p_mode
+            USING ERRCODE = '22023';  -- invalid_parameter_value
+    END IF;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._dispose_partition(text, text, text) IS
+    'Выбытие партиции: drop (DROP TABLE) или detach (DETACH PARTITION, таблица остаётся).';
+
+-- ----------------------------------------------------------------------------
+-- _apply_retention(text) → void
+-- Применяет retention к зарегистрированной таблице по её part_config:
+--   - retention_mode='none' ИЛИ retention IS NULL → ранний RETURN (no-op).
+--   - range: cutoff = time_anchor − retention::interval
+--   - int:   cutoff = int_anchor  − retention::bigint
+-- Партиции (не DEFAULT) с range_end <= cutoff выбывают согласно retention_mode.
+-- Якорь вычисляется здесь же и совпадает с якорем premake_partitions (оба
+-- используют _get_time_anchor / _get_int_anchor в одной транзакции).
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._apply_retention(p_parent text)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_schema     name;
+    v_table      name;
+    v_mode       text;
+    v_retention  text;
+    v_type       text;
+    v_interval_text text;
+    v_control    text;
+    v_int_start  bigint;
+    v_parts      text[];
+    v_part       text;
+    -- anchor / cutoff
+    v_time_anchor timestamptz;
+    v_cutoff_ts   timestamptz;
+    v_step        bigint;
+    v_int_anchor  bigint;
+    v_cutoff_int  bigint;
+BEGIN
+    SELECT retention_mode, retention, partition_type, partition_interval,
+           control, int_start
+      INTO v_mode, v_retention, v_type, v_interval_text, v_control, v_int_start
+    FROM @extschema@.part_config
+    WHERE parent_table = p_parent;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Таблица % не зарегистрирована в part_config', p_parent
+            USING ERRCODE = '42P01';  -- undefined_table
+    END IF;
+
+    -- Ранний выход: retention выключен
+    IF v_mode = 'none' OR v_retention IS NULL THEN
+        RETURN;
+    END IF;
+
+    SELECT * INTO v_schema, v_table FROM @extschema@._parse_parent_table(p_parent);
+
+    -- Список выбывающих партиций материализуем ВНЕ цикла: выбытие (DROP/DETACH)
+    -- меняет pg_inherits, и курсор поверх него внутри цикла ненадёжен.
+    IF v_type = 'range' THEN
+        v_time_anchor := @extschema@._get_time_anchor(v_interval_text::interval);
+        v_cutoff_ts   := v_time_anchor - v_retention::interval;
+        SELECT array_agg(part_name) INTO v_parts
+        FROM @extschema@._list_partitions_le(p_parent, v_cutoff_ts);
+
+    ELSIF v_type = 'int' THEN
+        v_step       := v_interval_text::bigint;
+        v_int_anchor := @extschema@._get_int_anchor(
+            v_schema, v_table, v_control, v_step, COALESCE(v_int_start, 0)
+        );
+        v_cutoff_int := v_int_anchor - v_retention::bigint;
+        SELECT array_agg(part_name) INTO v_parts
+        FROM @extschema@._list_partitions_le(p_parent, v_cutoff_int);
+
+    ELSE
+        RAISE EXCEPTION 'Неизвестный тип партиционирования: %', v_type
+            USING ERRCODE = '0A000';
+    END IF;
+
+    FOREACH v_part IN ARRAY COALESCE(v_parts, ARRAY[]::text[]) LOOP
+        PERFORM @extschema@._dispose_partition(p_parent, v_part, v_mode);
+    END LOOP;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._apply_retention(text) IS
+    'Применяет retention: выбытие партиций с range_end <= cutoff относительно текущего якоря.';
+
+-- ----------------------------------------------------------------------------
+-- _run_maintenance_one(text) → void
+-- Обслуживание одной таблицы: чтение конфига (проверка регистрации),
+-- premake_partitions (достроение окна), _apply_retention. Порядок шагов
+-- зафиксирован: сначала окно, затем retention на одном текущем якоре.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._run_maintenance_one(p_parent text)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_dummy text;
+BEGIN
+    SELECT parent_table INTO v_dummy
+    FROM @extschema@.part_config
+    WHERE parent_table = p_parent;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Таблица % не зарегистрирована в part_config', p_parent
+            USING ERRCODE = '42P01';  -- undefined_table
+    END IF;
+
+    -- (1) достроение окна партиций
+    PERFORM @extschema@.premake_partitions(p_parent);
+    -- (2) retention
+    PERFORM @extschema@._apply_retention(p_parent);
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._run_maintenance_one(text) IS
+    'Обслуживание одной таблицы: premake, затем retention.';
+
+-- ----------------------------------------------------------------------------
+-- run_maintenance(text DEFAULT NULL) → void
+-- Единая точка обслуживания:
+--   p_parent = NULL → обходит все строки part_config с automatic_maintenance,
+--                     вызывает _run_maintenance_one для каждой.
+--   p_parent задан  → обслуживание одной таблицы (должна быть зарегистрирована).
+-- При ошибке обслуживания одной таблицы обход прерывается (v1 не маскирует ошибки).
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@.run_maintenance(p_parent text DEFAULT NULL)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_parent text;
+BEGIN
+    IF p_parent IS NULL THEN
+        FOR v_parent IN
+            SELECT parent_table
+            FROM @extschema@.part_config
+            WHERE automatic_maintenance
+            ORDER BY parent_table
+        LOOP
+            PERFORM @extschema@._run_maintenance_one(v_parent);
+        END LOOP;
+        RETURN;
+    END IF;
+
+    -- Проверка schema-qualified имени (даёт понятную ошибку при отсутствии схемы)
+    PERFORM @extschema@._parse_parent_table(p_parent);
+    -- Проверка регистрации и само обслуживание — в _run_maintenance_one
+    PERFORM @extschema@._run_maintenance_one(p_parent);
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@.run_maintenance(text) IS
+    'Обслуживание одной таблицы (p_parent) или всех с automatic_maintenance (NULL): premake + retention.';
+
