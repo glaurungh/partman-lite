@@ -1255,3 +1255,209 @@ $$;
 COMMENT ON FUNCTION @extschema@.run_maintenance(text) IS
     'Обслуживание одной таблицы (p_parent) или всех с automatic_maintenance (NULL): premake + retention.';
 
+-- ============================================================================
+-- Этап 8: утилиты — show_partitions / check_default / detach_partition
+-- ============================================================================
+
+-- ----------------------------------------------------------------------------
+-- _partition_bounds_full(regclass) → TABLE(part_name text, range_start text,
+--                                          range_end text, is_default boolean)
+-- Для каждой дочерней таблицы (партиции) родителя возвращает имя, ОБЕ границы
+-- диапазона (range_start, range_end) и признак DEFAULT-партиции. Границы
+-- извлекаются из relpartbound через pg_get_expr:
+--   FOR VALUES FROM ('...') TO ('...')  — обычная партиция
+--   DEFAULT                             — DEFAULT-партиция (обе границы NULL)
+--   FROM (MINVALUE) / TO (MAXVALUE)     — соответствующая граница NULL
+-- В отличие от _partition_bounds (только range_end, для retention), этот хелпер
+-- нужен для инспекции (show_partitions): отдаёт и нижнюю границу, и is_default.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._partition_bounds_full(p_parent_oid regclass)
+RETURNS TABLE (part_name text, range_start text, range_end text, is_default boolean)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_expr     text;
+    v_m_start  text[];
+    v_m_end    text[];
+BEGIN
+    FOR part_name, v_expr IN
+        SELECT c.relname, pg_get_expr(c.relpartbound, c.oid)
+        FROM pg_inherits i
+        JOIN pg_class c ON c.oid = i.inhrelid
+        WHERE i.inhparent = p_parent_oid
+        ORDER BY c.relname
+    LOOP
+        is_default := (v_expr = 'DEFAULT');
+        IF is_default THEN
+            range_start := NULL;
+            range_end   := NULL;
+        ELSE
+            -- Нижняя граница: текст между FROM (' и '). MINVALUE → NULL.
+            v_m_start := regexp_match(v_expr, ' FROM \(''([^'']*)''\)');
+            range_start := v_m_start[1];
+            -- Верхняя граница: текст между TO (' и '). MAXVALUE/нет TO → NULL.
+            v_m_end := regexp_match(v_expr, ' TO \(''([^'']*)''\)');
+            range_end := v_m_end[1];
+        END IF;
+        RETURN NEXT;
+    END LOOP;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._partition_bounds_full(regclass) IS
+    'Имя, обе границы диапазона и признак DEFAULT для каждой партиции родителя; NULL-границы для DEFAULT/MINVALUE/MAXVALUE.';
+
+-- ----------------------------------------------------------------------------
+-- show_partitions(text) → TABLE(part_name text, range_start text,
+--                                 range_end text, is_default boolean)
+-- Публичная инспекция партиций зарегистрированной таблицы: имя, нижняя и
+-- верхняя границы (text, как в _partition_bounds — приведение к типу на стороне
+-- вызывающего), признак DEFAULT-партиции. DEFAULT включается в результат с
+-- NULL-границами. Поддерживает range и int единообразно.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@.show_partitions(p_parent text)
+RETURNS TABLE (part_name text, range_start text, range_end text, is_default boolean)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_dummy text;
+BEGIN
+    -- Проверка schema-qualified имени В ПЕРВУЮ ОЧЕРЕДЬ: так имя без схемы
+    -- (напр. 'events') получает осмысленную ошибку 22023 «требуется schema.table»,
+    -- а не «не зарегистрирована» (ведь part_config хранит полные имена).
+    PERFORM @extschema@._parse_parent_table(p_parent);
+
+    -- Проверка регистрации
+    SELECT parent_table INTO v_dummy
+    FROM @extschema@.part_config
+    WHERE parent_table = p_parent;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Таблица % не зарегистрирована в part_config', p_parent
+            USING ERRCODE = '42P01';  -- undefined_table
+    END IF;
+
+    RETURN QUERY
+    SELECT * FROM @extschema@._partition_bounds_full(p_parent::regclass);
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@.show_partitions(text) IS
+    'Список партиций зарегистрированной таблицы с границами и признаком DEFAULT (range/int).';
+
+-- ----------------------------------------------------------------------------
+-- check_default(text) → bigint
+-- Количество «стрэй»-строк в DEFAULT-партиции зарегистрированной таблицы —
+-- строк, чьи значения контрольной колонки не попали ни в одну созданную
+-- партицию окна и остались в DEFAULT-буфере. Диагностика health'а буфера.
+-- Прямой count(*) по <parent>_default (планировщик не расширяет имя до
+-- родителя); не модифицирует данные и не трогает объект DEFAULT.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@.check_default(p_parent text)
+RETURNS bigint
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_schema name;
+    v_table  name;
+    v_dummy  text;
+    v_cnt    bigint;
+BEGIN
+    -- Проверка schema-qualified имени В ПЕРВУЮ ОЧЕРЕДЬ (см. show_partitions).
+    SELECT * INTO v_schema, v_table FROM @extschema@._parse_parent_table(p_parent);
+
+    -- Проверка регистрации
+    SELECT parent_table INTO v_dummy
+    FROM @extschema@.part_config
+    WHERE parent_table = p_parent;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Таблица % не зарегистрирована в part_config', p_parent
+            USING ERRCODE = '42P01';  -- undefined_table
+    END IF;
+
+    -- Прямой count по DEFAULT-партиции (имя фиксировано конвенцией <table>_default)
+    EXECUTE format('SELECT count(*) FROM %I.%I', v_schema, v_table || '_default')
+        INTO v_cnt;
+
+    RETURN v_cnt;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@.check_default(text) IS
+    'Количество строк в DEFAULT-партиции зарегистрированной таблицы (диагностика буфера).';
+
+-- ----------------------------------------------------------------------------
+-- detach_partition(text, text) → void
+-- Публичное ручное открепление одной партиции от родителя. Использует обычный
+-- DETACH PARTITION (через _dispose_partition; короткая ACCESS EXCLUSIVE
+-- блокировка, как в retention — операция сервисного окна). Конкурентный режим
+-- (DETACH PARTITION CONCURRENTLY) сознательно НЕ поддерживается: он запрещён
+-- Postgres из тела функции/процедуры и невозможен при наличии DEFAULT-партиции,
+-- которую partman-lite всегда создаёт (см. change add-utils-show-check-detach,
+-- design.md Decision 4).
+-- DEFAULT-партиция защищена от открепления (она сохраняет роль буфера).
+-- p_partition принимается как text; для сравнения/DDL берётся последний
+-- компонент имени — можно передавать как с указанием схемы, так и без.
+-- Все идентификаторы экранируются через format('%I').
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@.detach_partition(
+    p_parent    text,
+    p_partition text
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_schema    name;
+    v_parent    name;
+    v_dummy     text;
+    v_part_name name;
+    v_is_part   boolean;
+BEGIN
+    -- Проверка schema-qualified имени В ПЕРВУЮ ОЧЕРЕДЬ (см. show_partitions).
+    SELECT * INTO v_schema, v_parent FROM @extschema@._parse_parent_table(p_parent);
+
+    -- Проверка регистрации
+    SELECT parent_table INTO v_dummy
+    FROM @extschema@.part_config
+    WHERE parent_table = p_parent;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Таблица % не зарегистрирована в part_config', p_parent
+            USING ERRCODE = '42P01';  -- undefined_table
+    END IF;
+
+    -- Последний компонент p_partition (поддержка имени со схемой и без).
+    v_part_name := split_part(p_partition, '.',
+                              array_length(string_to_array(p_partition, '.'), 1));
+
+    -- Защита DEFAULT: имя партиции, равное <table>_default, нельзя откреплять.
+    IF v_part_name = (v_parent || '_default') THEN
+        RAISE EXCEPTION 'DEFAULT-партиция не может быть откреплена: %', p_partition
+            USING ERRCODE = '55000';  -- object_not_in_prerequisite_state
+    END IF;
+
+    -- Проверка, что p_partition — действительно партиция p_parent (по relname).
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_inherits i
+        JOIN pg_class c ON c.oid = i.inhrelid
+        WHERE i.inhparent = p_parent::regclass
+          AND c.relname = v_part_name
+    ) INTO v_is_part;
+
+    IF NOT v_is_part THEN
+        RAISE EXCEPTION 'Партиция % не является партицией таблицы %', p_partition, p_parent
+            USING ERRCODE = '42P01';  -- undefined_table
+    END IF;
+
+    -- Обычный DETACH — делегируем в существующий _dispose_partition (там
+    -- format('%I') и ACCESS EXCLUSIVE на родителя, идентично retention).
+    PERFORM @extschema@._dispose_partition(p_parent, v_part_name, 'detach');
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@.detach_partition(text, text) IS
+    'Ручное открепление партиции (обычный DETACH, как в retention). DEFAULT защищён. Конкурентный режим не поддерживается.';
+
