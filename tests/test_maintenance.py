@@ -259,20 +259,15 @@ def test_run_maintenance_all_noop_when_none_automatic(ext):
 def test_run_maintenance_all_aborts_on_error(two_tables):
     """12.4: ошибка обслуживания одной таблицы прерывает обход.
 
-    Помещаем в DEFAULT events_a строку, попадающую в диапазон одной из будущих
-    партиций окна (якорь + 2 месяца) → ATTACH-конфликт при premake прерывает обход.
+    Раньше триггером был ATTACH-конфликт строки DEFAULT, но с change
+    add-sweep-default такие строки переносятся (ошибки больше нет). Теперь
+    используем легитимный иной источник ошибки: некорректное значение retention
+    (не приводится к interval) в одной таблице → _apply_retention падает при
+    cast, и обход прерывается (поведение «прерывание на первой ошибке» сохранено).
     """
     _set_premake(two_tables, "public.events_a", 2, 1)
     _set_premake(two_tables, "public.events_b", 2, 1)
-    # Значение в диапазоне партиции окна «якорь + 2 месяца» (premake_future=2):
-    # ATTACH для неё упадёт на конфликтующей строке в DEFAULT.
-    two_tables.execute(
-        """
-        INSERT INTO public.events_a (created_at, data)
-        SELECT partman_lite._get_time_anchor('1 month'::interval)
-               + interval '2 months' + interval '15 days',
-               'conflict'
-        """
-    )
+    # events_a: retention_mode='drop' + неразборный retention → ошибка cast.
+    _set_retention(two_tables, "public.events_a", "drop", "garbage_interval")
     with pytest.raises(Exception):
         two_tables.execute("SELECT partman_lite.run_maintenance(NULL)")

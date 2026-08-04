@@ -29,7 +29,6 @@ CREATE TABLE @extschema@.part_config (
         CHECK (retention_mode IN ('drop', 'detach', 'none')),
     -- порог: '30 days' (range) / '10000' (int); NULL => retention выключен
     retention             text,
-    sweep_default         boolean     NOT NULL DEFAULT false,
     -- точка отсчёта для int при отсутствии данных
     int_start             bigint      NOT NULL DEFAULT 0,
     -- формат имени партиции для to_char (time); для int игнорируется
@@ -59,8 +58,6 @@ COMMENT ON COLUMN @extschema@.part_config.retention_mode IS
     'drop = удалять старые партиции; detach = откреплять (оставлять таблицу); none = не трогать.';
 COMMENT ON COLUMN @extschema@.part_config.retention IS
     'Порог выбытия (interval для range / bigint для int); NULL => retention выключен.';
-COMMENT ON COLUMN @extschema@.part_config.sweep_default IS
-    'true => run_maintenance переносит строки из DEFAULT в подходящие партиции (поведение partman).';
 COMMENT ON COLUMN @extschema@.part_config.int_start IS
     'Стартовое значение якоря для int при отсутствии данных.';
 COMMENT ON COLUMN @extschema@.part_config.datetime_string IS
@@ -527,19 +524,33 @@ BEGIN
         );
     END IF;
 
-    -- 2. Добавляем временный CHECK на диапазон (нужен для ATTACH без full scan)
+    -- 2. Перенос строк из DEFAULT-партиции, попадающих в [p_start, p_end), в
+    --    создаваемую standalone-таблицу. Идёт ДО ATTACH: к моменту ATTACH DEFAULT
+    --    чист в этом диапазоне, поэтому ATTACH проходит без ошибки конфликта и
+    --    без full scan. Атомарно: DELETE и INSERT в одном выражении (Crunchy).
+    --    DEFAULT-партиция называется <table>_default (см. _create_default_partition).
+    EXECUTE format(
+        'WITH moved AS ('
+            ' DELETE FROM %I.%I WHERE %I >= %L AND %I < %L RETURNING *'
+        ') INSERT INTO %s SELECT * FROM moved',
+        p_schema, p_table || '_default',
+        p_control, p_start, p_control, p_end,
+        v_part_full
+    );
+
+    -- 3. Добавляем временный CHECK на диапазон (нужен для ATTACH без full scan)
     EXECUTE format(
         'ALTER TABLE %s ADD CONSTRAINT %I CHECK (%I >= %L AND %I < %L) NOT VALID',
         v_part_full, v_chk_name, p_control, p_start, p_control, p_end
     );
 
-    -- 3. ATTACH к родителю
+    -- 4. ATTACH к родителю
     EXECUTE format(
         'ALTER TABLE %I.%I ATTACH PARTITION %s FOR VALUES FROM (%L) TO (%L)',
         p_schema, p_table, v_part_full, p_start, p_end
     );
 
-    -- 4. Убираем временный CHECK (ATTACH оставил своё partition constraint)
+    -- 5. Убираем временный CHECK (ATTACH оставил своё partition constraint)
     EXECUTE format(
         'ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I',
         v_part_full, v_chk_name
@@ -548,7 +559,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION @extschema@._create_single_partition(name, name, text, timestamptz, timestamptz, text) IS
-    'Безопасное создание партиции через ATTACH + временный CHECK (без full scan DEFAULT).';
+    'Безопасное создание партиции: перенос строк DEFAULT в диапазоне в новую партицию, затем ATTACH + временный CHECK.';
 
 -- ----------------------------------------------------------------------------
 -- _create_single_partition(name, name, text, bigint, bigint, text) → void
@@ -602,19 +613,31 @@ BEGIN
         );
     END IF;
 
-    -- 2. Добавляем временный CHECK на диапазон (нужен для ATTACH без full scan)
+    -- 2. Перенос строк из DEFAULT-партиции, попадающих в [p_start, p_end), в
+    --    создаваемую standalone-таблицу (до ATTACH — см. range-перегрузку).
+    --    Границы bigint подставляются как числа (%s, без кавычек).
+    EXECUTE format(
+        'WITH moved AS ('
+            ' DELETE FROM %I.%I WHERE %I >= %s AND %I < %s RETURNING *'
+        ') INSERT INTO %s SELECT * FROM moved',
+        p_schema, p_table || '_default',
+        p_control, p_start, p_control, p_end,
+        v_part_full
+    );
+
+    -- 3. Добавляем временный CHECK на диапазон (нужен для ATTACH без full scan)
     EXECUTE format(
         'ALTER TABLE %s ADD CONSTRAINT %I CHECK (%I >= %s AND %I < %s) NOT VALID',
         v_part_full, v_chk_name, p_control, p_start, p_control, p_end
     );
 
-    -- 3. ATTACH к родителю
+    -- 4. ATTACH к родителю
     EXECUTE format(
         'ALTER TABLE %I.%I ATTACH PARTITION %s FOR VALUES FROM (%s) TO (%s)',
         p_schema, p_table, v_part_full, p_start, p_end
     );
 
-    -- 4. Убираем временный CHECK (ATTACH оставил своё partition constraint)
+    -- 5. Убираем временный CHECK (ATTACH оставил своё partition constraint)
     EXECUTE format(
         'ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I',
         v_part_full, v_chk_name
@@ -623,7 +646,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION @extschema@._create_single_partition(name, name, text, bigint, bigint, text) IS
-    'Безопасное создание int-партиции через ATTACH + временный CHECK (без full scan DEFAULT).';
+    'Безопасное создание int-партиции: перенос строк DEFAULT в диапазоне в новую партицию, затем ATTACH + временный CHECK.';
 
 -- ----------------------------------------------------------------------------
 -- create_parent(text, text, text, text, ...) → void
@@ -667,6 +690,12 @@ BEGIN
     SELECT * INTO v_schema, v_table FROM @extschema@._parse_parent_table(p_parent);
     PERFORM @extschema@._check_control_column(v_schema, v_table, p_control, p_type);
     v_norm_interval := @extschema@._validate_interval(p_interval, p_type);
+
+    -- Эксклюзивная блокировка родителя на всю операцию: создание DEFAULT,
+    -- перенос строк и ATTACH начального окна атомарны относительно параллельных
+    -- писателей (иначе писатель между переносом и ATTACH испортит DEFAULT).
+    -- Обслуживание/создание проводятся в сервисное окно.
+    EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', v_schema, v_table);
 
     -- Регистрируем конфигурацию
     PERFORM @extschema@._register_config(
@@ -725,8 +754,9 @@ COMMENT ON FUNCTION @extschema@.create_parent(text, text, text, text, integer, i
 -- create_partition(text, timestamptz, timestamptz) → void
 -- Создаёт одну партицию по явно заданным границам [p_range_start, p_range_end)
 -- для уже зарегистрированной таблицы. Идемпотентно (см. _create_single_partition).
--- Если DEFAULT содержит строки, чьи значения попадают в диапазон — ATTACH
--- возбудит ошибку Postgres (перенос строк — отдельная возможность обслуживания).
+-- Если DEFAULT содержит строки, чьи значения попадают в диапазон, они
+-- переносятся в создаваемую партицию до ATTACH (см. _create_single_partition),
+-- поэтому ошибки конфликта ATTACH не возникает.
 -- ----------------------------------------------------------------------------
 CREATE FUNCTION @extschema@.create_partition(
     p_parent       text,
@@ -767,6 +797,10 @@ BEGIN
         RAISE EXCEPTION 'Некорректные границы партиции: [%, %)', p_range_start, p_range_end
             USING ERRCODE = '22023';  -- invalid_parameter_value
     END IF;
+
+    -- Эксклюзивная блокировка: перенос строк + ATTACH атомарны относительно
+    -- параллельных писателей (сервисное окно).
+    EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', v_schema, v_table);
 
     v_fmt := COALESCE(v_fmt, 'YYYY_MM_DD');
     PERFORM @extschema@._create_single_partition(
@@ -824,6 +858,9 @@ BEGIN
             USING ERRCODE = '22023';  -- invalid_parameter_value
     END IF;
 
+    -- Эксклюзивная блокировка: перенос строк + ATTACH атомарны (сервисное окно).
+    EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', v_schema, v_table);
+
     PERFORM @extschema@._create_single_partition(
         v_schema, v_table, v_control, p_range_start, p_range_end, NULL
     );
@@ -837,8 +874,9 @@ COMMENT ON FUNCTION @extschema@.create_partition(text, bigint, bigint) IS
 -- premake_partitions(text) → void
 -- Дозаполняет окно партиций вокруг текущего якоря (premake_future вперёд,
 -- premake_past назад) по настройкам part_config. Идемпотентно: уже существующие
--- партиции сохраняются, повторный вызов — no-op. Конфликт строки DEFAULT с
--- диапазоном партиции окна прерывает операцию ошибкой ATTACH.
+-- партиции сохраняются, повторный вызов — no-op. Строки DEFAULT, попадающие в
+-- диапазоны недостающих партиций, переносятся в них при создании (ошибки
+-- ATTACH-конфликта больше не возникает).
 -- ----------------------------------------------------------------------------
 CREATE FUNCTION @extschema@.premake_partitions(p_parent text)
 RETURNS void
@@ -878,6 +916,11 @@ BEGIN
         RAISE EXCEPTION 'Таблица % не зарегистрирована в part_config', p_parent
             USING ERRCODE = '42P01';  -- undefined_table
     END IF;
+
+    -- Эксклюзивная блокировка: создание нескольких партиций окна с переносом
+    -- строк и ATTACH атомарно относительно параллельных писателей (сервисное
+    -- окно). Держится всю функцию; снимается по завершении транзакции.
+    EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', v_schema, v_table);
 
     IF v_type = 'range' THEN
         v_interval := v_interval_text::interval;
@@ -1145,7 +1188,9 @@ RETURNS void
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    v_dummy text;
+    v_dummy  text;
+    v_schema name;
+    v_table  name;
 BEGIN
     SELECT parent_table INTO v_dummy
     FROM @extschema@.part_config
@@ -1156,7 +1201,14 @@ BEGIN
             USING ERRCODE = '42P01';  -- undefined_table
     END IF;
 
-    -- (1) достроение окна партиций
+    -- Эксклюзивная блокировка на всю операцию обслуживания (premake + retention):
+    -- создание партиций с переносом строк и retention-выбытие атомарны
+    -- относительно параллельных писателей (сервисное окно). Держится до конца
+    -- транзакции; premake_partitions внутри переукрепляет её (idempotent LOCK).
+    SELECT * INTO v_schema, v_table FROM @extschema@._parse_parent_table(p_parent);
+    EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', v_schema, v_table);
+
+    -- (1) достроение окна партиций (переносит строки DEFAULT в новые партиции)
     PERFORM @extschema@.premake_partitions(p_parent);
     -- (2) retention
     PERFORM @extschema@._apply_retention(p_parent);

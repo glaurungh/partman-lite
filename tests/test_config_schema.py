@@ -42,7 +42,6 @@ REQUIRED_COLUMNS = {
     "premake_past": "integer",
     "retention_mode": "text",
     "retention": "text",
-    "sweep_default": "boolean",
     "int_start": "bigint",
     "datetime_string": "text",
     "template_table": "text",
@@ -86,8 +85,21 @@ def test_defaults(ext):
     assert defaults["premake_future"] == "4"
     assert defaults["premake_past"] == "1"
     assert defaults["retention_mode"] == "'none'::text"
-    assert defaults["sweep_default"] == "false"
     assert defaults["automatic_maintenance"] == "true"
+
+
+def test_sweep_default_column_does_not_exist(ext):
+    """Колонка sweep_default удалена — переноса строк всегда включён."""
+    ext.execute(
+        """
+        SELECT count(*)
+        FROM information_schema.columns
+        WHERE table_schema = 'partman_lite'
+          AND table_name = 'part_config'
+          AND column_name = 'sweep_default'
+        """
+    )
+    assert ext.fetchone()[0] == 0
 
 
 # ─── хелпер _parse_parent_table ──────────────────────────────────────────────

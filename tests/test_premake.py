@@ -186,21 +186,25 @@ def test_create_partition_with_default_rows_other_range(events):
     assert events.fetchone()[0] == "events_default"
 
 
-def test_create_partition_conflict_default_row_raises(events):
-    """2.5: строка DEFAULT в диапазоне новой партиции → ошибка, строка остаётся."""
+def test_create_partition_conflict_default_row_moves(events):
+    """2.5 (пересмотрено): строка DEFAULT в диапазоне новой партиции переносится.
+
+    Раньше (этап 4) ATTACH падал на конфликтующей строке. Теперь create_partition
+    переносит такие строки в создаваемую партицию до ATTACH (change
+    add-sweep-default) — ошибки нет, строка переезжает.
+    """
     events.execute(
         "INSERT INTO public.events (created_at, data) VALUES ('2025-01-15', 'conflict')"
     )
     before = _child_count(events, "public.events")
-    with pytest.raises(Exception):
-        _create_partition(events, "public.events", "2025-01-01", "2025-02-01")
-    # Партиция не создалась
-    assert _child_count(events, "public.events") == before
-    # Строка осталась в DEFAULT
+    _create_partition(events, "public.events", "2025-01-01", "2025-02-01")
+    # Партиция создалась
+    assert _child_count(events, "public.events") == before + 1
+    # Строка покинула DEFAULT и переехала в новую партицию
     events.execute(
         "SELECT tableoid::regclass::text FROM public.events WHERE data='conflict'"
     )
-    assert events.fetchone()[0] == "events_default"
+    assert events.fetchone()[0] == "events_2025_01_01"
 
 
 def test_create_partition_unregistered_parent_raises(ext):
@@ -321,11 +325,12 @@ def test_premake_routes_insert_into_window(events):
     assert loc != "events_default", f"строка попала в DEFAULT: {loc}"
 
 
-def test_premake_conflict_default_row_raises(events):
-    """4.5: строка DEFAULT в диапазоне партиции окна прерывает premake ошибкой.
+def test_premake_conflict_default_row_moves(events):
+    """4.5 (пересмотрено): строка DEFAULT в диапазоне партиции окна переносится.
 
-    Помещаем строку в далёкое будущее, попадающее в одну из будущих партиций
-    окна, и вызываем premake — ATTACH для этой партиции упадёт.
+    Раньше (этап 4) premake падал на конфликтующей строке. Теперь premake
+    переносит такие строки в создаваемую партицию окна до ATTACH (change
+    add-sweep-default) — ошибки нет, окно достраивается, строка переезжает.
     """
     events.execute(
         """
@@ -344,8 +349,15 @@ def test_premake_conflict_default_row_raises(events):
                'conflict'
         """
     )
-    with pytest.raises(Exception):
-        _premake(events, "public.events")
+    _premake(events, "public.events")
+    # Окно достроено (premake 2/1 → 4 партиции)
+    assert _window_count(events, "public.events") == 4
+    # Строка покинула DEFAULT и переехала в партицию окна
+    events.execute(
+        "SELECT tableoid::regclass::text FROM public.events WHERE data='conflict'"
+    )
+    loc = events.fetchone()[0]
+    assert loc != "events_default", f"строка осталась в DEFAULT: {loc}"
 
 
 def test_premake_unregistered_parent_raises(ext):

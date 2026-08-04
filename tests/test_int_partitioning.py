@@ -405,8 +405,12 @@ def test_create_partition_int_with_default_rows_other_range(events_int_plain):
     assert events_int_plain.fetchone()[0] == "events_int_default"
 
 
-def test_create_partition_int_conflict_default_row_raises(events_int_plain):
-    """6.5: строка DEFAULT со значением в [5000,6000) → ошибка, строка остаётся."""
+def test_create_partition_int_conflict_default_row_moves(events_int_plain):
+    """6.5 (пересмотрено): строка DEFAULT в [5000,6000) переносится в новую int-партицию.
+
+    Раньше (этап 5) ATTACH падал на конфликтующей строке. Теперь create_partition
+    переносит её в создаваемую партицию до ATTACH (change add-sweep-default).
+    """
     _call_create_parent(
         events_int_plain,
         "public.events_int",
@@ -418,13 +422,14 @@ def test_create_partition_int_conflict_default_row_raises(events_int_plain):
         "INSERT INTO public.events_int (user_id, data) VALUES (5500, 'conflict')"
     )
     before = _child_count(events_int_plain, "public.events_int")
-    with pytest.raises(Exception):
-        _create_int_partition(events_int_plain, "public.events_int", 5000, 6000)
-    assert _child_count(events_int_plain, "public.events_int") == before
+    _create_int_partition(events_int_plain, "public.events_int", 5000, 6000)
+    # Партиция создалась
+    assert _child_count(events_int_plain, "public.events_int") == before + 1
+    # Строка покинула DEFAULT и переехала в новую int-партицию
     events_int_plain.execute(
         "SELECT tableoid::regclass::text FROM public.events_int WHERE data='conflict'"
     )
-    assert events_int_plain.fetchone()[0] == "events_int_default"
+    assert events_int_plain.fetchone()[0] == "events_int_5000"
 
 
 def test_create_partition_int_unregistered_parent_raises(ext):
@@ -607,8 +612,12 @@ def test_premake_int_anchor_follows_growing_max(events_int_plain):
     assert loc == "events_int_12000", f"строка 'grow' в {loc}, а не в events_int_12000"
 
 
-def test_premake_int_conflict_default_row_raises(events_int_plain):
-    """8.6: строка DEFAULT в диапазоне int-партиции окна прерывает premake."""
+def test_premake_int_conflict_default_row_moves(events_int_plain):
+    """8.6 (пересмотрено): строка DEFAULT в диапазоне int-партиции окна переносится.
+
+    Раньше (этап 5) int-premake падал на конфликтующей строке. Теперь premake
+    переносит её в создаваемую партицию окна до ATTACH (change add-sweep-default).
+    """
     _call_create_parent(
         events_int_plain,
         "public.events_int",
@@ -627,8 +636,13 @@ def test_premake_int_conflict_default_row_raises(events_int_plain):
         WHERE parent_table='public.events_int'
         """
     )
-    with pytest.raises(Exception):
-        _premake(events_int_plain, "public.events_int")
+    _premake(events_int_plain, "public.events_int")
+    # Строка покинула DEFAULT и переехала в партицию окна
+    events_int_plain.execute(
+        "SELECT tableoid::regclass::text FROM public.events_int WHERE data='conflict'"
+    )
+    loc = events_int_plain.fetchone()[0]
+    assert loc != "events_int_default", f"строка осталась в DEFAULT: {loc}"
 
 
 def test_premake_int_unregistered_parent_raises(ext):
