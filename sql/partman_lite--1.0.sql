@@ -388,6 +388,43 @@ COMMENT ON FUNCTION @extschema@._get_time_anchor(interval) IS
     'Якорь окна для range: date_trunc по интервалу от now().';
 
 -- ----------------------------------------------------------------------------
+-- _get_int_anchor(name, name, text, bigint, bigint) → bigint
+-- Вычисляет якорь окна для int: floor(max(control)/step)*step по всем строкам
+-- родителя (декларативное партиционирование прозрачно учитывает партиции).
+-- При отсутствии данных (max IS NULL) возвращает p_int_start.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._get_int_anchor(
+    p_schema    name,
+    p_table     name,
+    p_control   text,
+    p_step      bigint,
+    p_int_start bigint
+)
+RETURNS bigint
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_max  bigint;
+    v_anchor bigint;
+BEGIN
+    EXECUTE format(
+        'SELECT max(%I) FROM %I.%I',
+        p_control, p_schema, p_table
+    ) INTO v_max;
+
+    IF v_max IS NULL THEN
+        RETURN p_int_start;
+    END IF;
+
+    v_anchor := floor(v_max::double precision / p_step::double precision)::bigint * p_step;
+    RETURN v_anchor;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._get_int_anchor(name, name, text, bigint, bigint) IS
+    'Якорь окна для int: floor(max(control)/step)*step; при отсутствии данных — int_start.';
+
+-- ----------------------------------------------------------------------------
 -- _generate_partition_name(text, timestamptz, text) → text
 -- Формирует имя партиции: <table>_<to_char(range_start, fmt)>'.
 -- Если формат NULL — выбираем по умолчанию (YYYY_MM для month, YYYY_MM_DD для day).
@@ -413,6 +450,27 @@ $$;
 
 COMMENT ON FUNCTION @extschema@._generate_partition_name(text, timestamptz, text) IS
     'Формирует имя партиции <table>_<to_char(range_start, fmt)>.';
+
+-- ----------------------------------------------------------------------------
+-- _generate_partition_name(text, bigint) → text  (перегрузка для int)
+-- Формирует имя int-партиции: <table>_<range_start>. Формат datetime_string
+-- для int игнорируется (см. part_config.datetime_string).
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._generate_partition_name(
+    p_table text,
+    p_start bigint
+)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+BEGIN
+    RETURN p_table || '_' || p_start::text;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._generate_partition_name(text, bigint) IS
+    'Формирует имя int-партиции <table>_<range_start>.';
 
 -- ----------------------------------------------------------------------------
 -- _create_single_partition(name, name, text, timestamptz, timestamptz, text) → void
@@ -493,6 +551,81 @@ COMMENT ON FUNCTION @extschema@._create_single_partition(name, name, text, times
     'Безопасное создание партиции через ATTACH + временный CHECK (без full scan DEFAULT).';
 
 -- ----------------------------------------------------------------------------
+-- _create_single_partition(name, name, text, bigint, bigint, text) → void
+-- Перегрузка для int: тот же безопасный ATTACH+CHECK-паттерн, что и для time,
+-- но с целочисленными границами [p_start, p_end). p_fmt игнорируется (имя
+-- int-партиции формируется по числовой нижней границе). Идемпотентно.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@._create_single_partition(
+    p_schema  name,
+    p_table   name,
+    p_control text,
+    p_start   bigint,
+    p_end     bigint,
+    p_fmt     text
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_parent_oid  regclass := format('%I.%I', p_schema, p_table)::regclass;
+    v_part_table  text;
+    v_part_full   text;
+    v_chk_name    text;
+    v_part_oid    oid;
+BEGIN
+    v_part_table := @extschema@._generate_partition_name(p_table, p_start);
+    v_part_full  := format('%I.%I', p_schema, v_part_table);
+    v_chk_name   := 'tmp_chk_' || v_part_table;
+
+    -- OID потенциально существующей таблицы с таким именем (или NULL)
+    SELECT c.oid
+    INTO v_part_oid
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relname = v_part_table
+      AND n.nspname = p_schema;
+
+    -- Уже прикреплена как партиция родителя? (идемпотентность)
+    IF v_part_oid IS NOT NULL AND EXISTS (
+        SELECT 1 FROM pg_inherits
+        WHERE inhparent = v_parent_oid AND inhrelid = v_part_oid
+    ) THEN
+        RETURN;
+    END IF;
+
+    IF v_part_oid IS NULL THEN
+        -- 1. Создаём standalone-таблицу как LIKE parent INCLUDING ALL
+        EXECUTE format(
+            'CREATE TABLE %s (LIKE %I.%I INCLUDING ALL)',
+            v_part_full, p_schema, p_table
+        );
+    END IF;
+
+    -- 2. Добавляем временный CHECK на диапазон (нужен для ATTACH без full scan)
+    EXECUTE format(
+        'ALTER TABLE %s ADD CONSTRAINT %I CHECK (%I >= %s AND %I < %s) NOT VALID',
+        v_part_full, v_chk_name, p_control, p_start, p_control, p_end
+    );
+
+    -- 3. ATTACH к родителю
+    EXECUTE format(
+        'ALTER TABLE %I.%I ATTACH PARTITION %s FOR VALUES FROM (%s) TO (%s)',
+        p_schema, p_table, v_part_full, p_start, p_end
+    );
+
+    -- 4. Убираем временный CHECK (ATTACH оставил своё partition constraint)
+    EXECUTE format(
+        'ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I',
+        v_part_full, v_chk_name
+    );
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@._create_single_partition(name, name, text, bigint, bigint, text) IS
+    'Безопасное создание int-партиции через ATTACH + временный CHECK (без full scan DEFAULT).';
+
+-- ----------------------------------------------------------------------------
 -- create_parent(text, text, text, text, ...) → void
 -- Публичная точка входа: регистрирует партиционированную таблицу в partman-lite,
 -- создаёт DEFAULT-партицию и начальное окно партиций.
@@ -514,13 +647,20 @@ AS $$
 DECLARE
     v_schema     name;
     v_table      name;
-    v_interval   interval;   -- для range
     v_norm_interval text;
-    v_anchor     timestamptz;
     v_fmt        text;
+    v_offset     integer;
+    -- range
+    v_interval   interval;
+    v_anchor     timestamptz;
     v_start      timestamptz;
     v_end        timestamptz;
-    v_offset     integer;
+    -- int
+    v_step       bigint;
+    v_int_anchor bigint;
+    v_int_start  bigint;
+    v_int_start_lo bigint;
+    v_int_end_lo bigint;
 BEGIN
     -- Валидация
     PERFORM @extschema@._check_parent_table(p_parent);
@@ -534,28 +674,43 @@ BEGIN
         p_premake_future, p_premake_past, p_datetime_string, p_template, p_int_start
     );
 
-    -- На этом этапе поддерживается только range; int — отдельный change.
-    IF p_type <> 'range' THEN
-        RAISE EXCEPTION 'Int-партиционирование поддерживается в отдельном change (получено тип: %)', p_type
-            USING ERRCODE = '0A000';
-    END IF;
-
-    -- Создаём DEFAULT-партицию
+    -- Создаём DEFAULT-партицию (общая для range и int)
     PERFORM @extschema@._create_default_partition(v_schema, v_table);
 
-    -- Создаём окно партиций (range)
-    v_interval := v_norm_interval::interval;
-    v_anchor   := @extschema@._get_time_anchor(v_interval);
-    v_fmt      := COALESCE(p_datetime_string, 'YYYY_MM_DD');
+    IF p_type = 'range' THEN
+        -- Окно партиций (range): date_trunc от now()
+        v_interval := v_norm_interval::interval;
+        v_anchor   := @extschema@._get_time_anchor(v_interval);
+        v_fmt      := COALESCE(p_datetime_string, 'YYYY_MM_DD');
 
-    -- От premake_past назад до premake_future вперёд
-    FOR v_offset IN -p_premake_past .. p_premake_future LOOP
-        v_start := v_anchor + (v_offset     ) * v_interval;
-        v_end   := v_anchor + (v_offset + 1 ) * v_interval;
-        PERFORM @extschema@._create_single_partition(
-            v_schema, v_table, p_control, v_start, v_end, v_fmt
+        FOR v_offset IN -p_premake_past .. p_premake_future LOOP
+            v_start := v_anchor + (v_offset    ) * v_interval;
+            v_end   := v_anchor + (v_offset + 1) * v_interval;
+            PERFORM @extschema@._create_single_partition(
+                v_schema, v_table, p_control, v_start, v_end, v_fmt
+            );
+        END LOOP;
+
+    ELSIF p_type = 'int' THEN
+        -- Окно партиций (int): вокруг якоря floor(max/step)*step (или int_start)
+        v_step       := v_norm_interval::bigint;
+        v_int_start  := COALESCE(p_int_start, 0);
+        v_int_anchor := @extschema@._get_int_anchor(
+            v_schema, v_table, p_control, v_step, v_int_start
         );
-    END LOOP;
+
+        FOR v_offset IN -p_premake_past .. p_premake_future LOOP
+            v_int_start_lo := v_int_anchor + (v_offset    ) * v_step;
+            v_int_end_lo   := v_int_anchor + (v_offset + 1) * v_step;
+            PERFORM @extschema@._create_single_partition(
+                v_schema, v_table, p_control, v_int_start_lo, v_int_end_lo, NULL
+            );
+        END LOOP;
+
+    ELSE
+        RAISE EXCEPTION 'Неизвестный тип партиционирования: %', p_type
+            USING ERRCODE = '0A000';
+    END IF;
 END;
 $$;
 
@@ -624,6 +779,61 @@ COMMENT ON FUNCTION @extschema@.create_partition(text, timestamptz, timestamptz)
     'Создаёт одну партицию по явным границам [start, end) для зарегистрированной таблицы.';
 
 -- ----------------------------------------------------------------------------
+-- create_partition(text, bigint, bigint) → void  (перегрузка для int)
+-- Создаёт одну int-партицию по явно заданным целочисленным границам
+-- [p_range_start, p_range_end) для уже зарегистрированной int-таблицы.
+-- Идемпотентно; безопасный ATTACH+CHECK-паттерн. Перегрузка диспетчеризуется
+-- по типу аргументов (bigint вместо timestamptz).
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@.create_partition(
+    p_parent       text,
+    p_range_start  bigint,
+    p_range_end    bigint
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_schema    name;
+    v_table     name;
+    v_control   text;
+    v_type      text;
+BEGIN
+    -- Разбор имени (даёт и проверку schema-qualified)
+    SELECT * INTO v_schema, v_table FROM @extschema@._parse_parent_table(p_parent);
+
+    -- Должна быть зарегистрирована в part_config
+    SELECT control, partition_type
+      INTO v_control, v_type
+    FROM @extschema@.part_config
+    WHERE parent_table = p_parent;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Таблица % не зарегистрирована в part_config', p_parent
+            USING ERRCODE = '42P01';  -- undefined_table
+    END IF;
+
+    -- Перегрузка int: таблица должна быть зарегистрирована как int
+    IF v_type <> 'int' THEN
+        RAISE EXCEPTION 'create_partition(bigint) применим только к int-таблице (зарегистрирован тип: %)', v_type
+            USING ERRCODE = '0A000';
+    END IF;
+
+    IF p_range_start IS NULL OR p_range_end IS NULL OR p_range_start >= p_range_end THEN
+        RAISE EXCEPTION 'Некорректные границы партиции: [%, %)', p_range_start, p_range_end
+            USING ERRCODE = '22023';  -- invalid_parameter_value
+    END IF;
+
+    PERFORM @extschema@._create_single_partition(
+        v_schema, v_table, v_control, p_range_start, p_range_end, NULL
+    );
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@.create_partition(text, bigint, bigint) IS
+    'Создаёт одну int-партицию по явным границам [start, end) для зарегистрированной int-таблицы.';
+
+-- ----------------------------------------------------------------------------
 -- premake_partitions(text) → void
 -- Дозаполняет окно партиций вокруг текущего якоря (premake_future вперёд,
 -- premake_past назад) по настройкам part_config. Идемпотентно: уже существующие
@@ -639,20 +849,28 @@ DECLARE
     v_table      name;
     v_control    text;
     v_type       text;
-    v_interval   interval;
+    v_interval_text text;
     v_fmt        text;
     v_future     integer;
     v_past       integer;
+    v_offset     integer;
+    -- range
+    v_interval   interval;
     v_anchor     timestamptz;
     v_start      timestamptz;
     v_end        timestamptz;
-    v_offset     integer;
+    -- int
+    v_step       bigint;
+    v_int_anchor bigint;
+    v_int_start  bigint;
+    v_int_start_lo bigint;
+    v_int_end_lo bigint;
 BEGIN
     SELECT * INTO v_schema, v_table FROM @extschema@._parse_parent_table(p_parent);
 
-    SELECT control, partition_type, partition_interval::interval,
+    SELECT control, partition_type, partition_interval,
            datetime_string, premake_future, premake_past
-      INTO v_control, v_type, v_interval, v_fmt, v_future, v_past
+      INTO v_control, v_type, v_interval_text, v_fmt, v_future, v_past
     FROM @extschema@.part_config
     WHERE parent_table = p_parent;
 
@@ -661,21 +879,41 @@ BEGIN
             USING ERRCODE = '42P01';  -- undefined_table
     END IF;
 
-    IF v_type <> 'range' THEN
-        RAISE EXCEPTION 'premake_partitions поддерживает только range (зарегистрирован тип: %)', v_type
+    IF v_type = 'range' THEN
+        v_interval := v_interval_text::interval;
+        v_anchor   := @extschema@._get_time_anchor(v_interval);
+        v_fmt      := COALESCE(v_fmt, 'YYYY_MM_DD');
+
+        FOR v_offset IN -v_past .. v_future LOOP
+            v_start := v_anchor + (v_offset    ) * v_interval;
+            v_end   := v_anchor + (v_offset + 1) * v_interval;
+            PERFORM @extschema@._create_single_partition(
+                v_schema, v_table, v_control, v_start, v_end, v_fmt
+            );
+        END LOOP;
+
+    ELSIF v_type = 'int' THEN
+        v_step       := v_interval_text::bigint;
+        SELECT int_start INTO v_int_start
+          FROM @extschema@.part_config
+         WHERE parent_table = p_parent;
+        v_int_start  := COALESCE(v_int_start, 0);
+        v_int_anchor := @extschema@._get_int_anchor(
+            v_schema, v_table, v_control, v_step, v_int_start
+        );
+
+        FOR v_offset IN -v_past .. v_future LOOP
+            v_int_start_lo := v_int_anchor + (v_offset    ) * v_step;
+            v_int_end_lo   := v_int_anchor + (v_offset + 1) * v_step;
+            PERFORM @extschema@._create_single_partition(
+                v_schema, v_table, v_control, v_int_start_lo, v_int_end_lo, NULL
+            );
+        END LOOP;
+
+    ELSE
+        RAISE EXCEPTION 'Неизвестный тип партиционирования: %', v_type
             USING ERRCODE = '0A000';
     END IF;
-
-    v_anchor := @extschema@._get_time_anchor(v_interval);
-    v_fmt    := COALESCE(v_fmt, 'YYYY_MM_DD');
-
-    FOR v_offset IN -v_past .. v_future LOOP
-        v_start := v_anchor + (v_offset    ) * v_interval;
-        v_end   := v_anchor + (v_offset + 1) * v_interval;
-        PERFORM @extschema@._create_single_partition(
-            v_schema, v_table, v_control, v_start, v_end, v_fmt
-        );
-    END LOOP;
 END;
 $$;
 
