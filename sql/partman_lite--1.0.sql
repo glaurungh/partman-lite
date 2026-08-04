@@ -561,3 +561,124 @@ $$;
 
 COMMENT ON FUNCTION @extschema@.create_parent(text, text, text, text, integer, integer, text, text, bigint) IS
     'Регистрирует партиционированную таблицу: валидация, конфиг, DEFAULT-партиция, окно партиций.';
+
+-- ============================================================================
+-- Этап 4: create_partition + premake_partitions
+-- ============================================================================
+
+-- ----------------------------------------------------------------------------
+-- create_partition(text, timestamptz, timestamptz) → void
+-- Создаёт одну партицию по явно заданным границам [p_range_start, p_range_end)
+-- для уже зарегистрированной таблицы. Идемпотентно (см. _create_single_partition).
+-- Если DEFAULT содержит строки, чьи значения попадают в диапазон — ATTACH
+-- возбудит ошибку Postgres (перенос строк — отдельная возможность обслуживания).
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@.create_partition(
+    p_parent       text,
+    p_range_start  timestamptz,
+    p_range_end    timestamptz
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_schema    name;
+    v_table     name;
+    v_control   text;
+    v_fmt       text;
+    v_type      text;
+BEGIN
+    -- Разбор имени (даёт и проверку schema-qualified)
+    SELECT * INTO v_schema, v_table FROM @extschema@._parse_parent_table(p_parent);
+
+    -- Должна быть зарегистрирована в part_config
+    SELECT control, partition_type, datetime_string
+      INTO v_control, v_type, v_fmt
+    FROM @extschema@.part_config
+    WHERE parent_table = p_parent;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Таблица % не зарегистрирована в part_config', p_parent
+            USING ERRCODE = '42P01';  -- undefined_table
+    END IF;
+
+    -- На этом этапе поддерживается только range
+    IF v_type <> 'range' THEN
+        RAISE EXCEPTION 'create_partition поддерживает только range (зарегистрирован тип: %)', v_type
+            USING ERRCODE = '0A000';
+    END IF;
+
+    IF p_range_start IS NULL OR p_range_end IS NULL OR p_range_start >= p_range_end THEN
+        RAISE EXCEPTION 'Некорректные границы партиции: [%, %)', p_range_start, p_range_end
+            USING ERRCODE = '22023';  -- invalid_parameter_value
+    END IF;
+
+    v_fmt := COALESCE(v_fmt, 'YYYY_MM_DD');
+    PERFORM @extschema@._create_single_partition(
+        v_schema, v_table, v_control, p_range_start, p_range_end, v_fmt
+    );
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@.create_partition(text, timestamptz, timestamptz) IS
+    'Создаёт одну партицию по явным границам [start, end) для зарегистрированной таблицы.';
+
+-- ----------------------------------------------------------------------------
+-- premake_partitions(text) → void
+-- Дозаполняет окно партиций вокруг текущего якоря (premake_future вперёд,
+-- premake_past назад) по настройкам part_config. Идемпотентно: уже существующие
+-- партиции сохраняются, повторный вызов — no-op. Конфликт строки DEFAULT с
+-- диапазоном партиции окна прерывает операцию ошибкой ATTACH.
+-- ----------------------------------------------------------------------------
+CREATE FUNCTION @extschema@.premake_partitions(p_parent text)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_schema     name;
+    v_table      name;
+    v_control    text;
+    v_type       text;
+    v_interval   interval;
+    v_fmt        text;
+    v_future     integer;
+    v_past       integer;
+    v_anchor     timestamptz;
+    v_start      timestamptz;
+    v_end        timestamptz;
+    v_offset     integer;
+BEGIN
+    SELECT * INTO v_schema, v_table FROM @extschema@._parse_parent_table(p_parent);
+
+    SELECT control, partition_type, partition_interval::interval,
+           datetime_string, premake_future, premake_past
+      INTO v_control, v_type, v_interval, v_fmt, v_future, v_past
+    FROM @extschema@.part_config
+    WHERE parent_table = p_parent;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Таблица % не зарегистрирована в part_config', p_parent
+            USING ERRCODE = '42P01';  -- undefined_table
+    END IF;
+
+    IF v_type <> 'range' THEN
+        RAISE EXCEPTION 'premake_partitions поддерживает только range (зарегистрирован тип: %)', v_type
+            USING ERRCODE = '0A000';
+    END IF;
+
+    v_anchor := @extschema@._get_time_anchor(v_interval);
+    v_fmt    := COALESCE(v_fmt, 'YYYY_MM_DD');
+
+    FOR v_offset IN -v_past .. v_future LOOP
+        v_start := v_anchor + (v_offset    ) * v_interval;
+        v_end   := v_anchor + (v_offset + 1) * v_interval;
+        PERFORM @extschema@._create_single_partition(
+            v_schema, v_table, v_control, v_start, v_end, v_fmt
+        );
+    END LOOP;
+END;
+$$;
+
+COMMENT ON FUNCTION @extschema@.premake_partitions(text) IS
+    'Дозаполняет окно партиций вокруг текущего якоря по настройкам part_config (range).';
+
