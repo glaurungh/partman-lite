@@ -1,0 +1,16 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Docker
+# (образы/объёмы не коммитим; docker-compose.yml — коммитим)
+
+# ZCode: сессионные планы не коммитим, но команды/skills (openspec) — коммитим
+.zcode/plans/
+
+# OpenSpec: specs + changes + config коммитим (это source of truth).
+
+# OS
+.DS_Store

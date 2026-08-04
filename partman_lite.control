@@ -1,0 +1,5 @@
+# partman-lite extension
+comment = 'Lightweight pg_partman alternative: fixed-window partition management with a default-partition buffer'
+default_version = '1.0'
+relocatable = false
+schema = partman_lite

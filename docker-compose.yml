@@ -1,0 +1,21 @@
+version: "3.8"
+
+services:
+  db:
+    build: .
+    image: partman-lite-db
+    container_name: partman-lite-db
+    environment:
+      POSTGRES_DB: ${PG_DB:-partman_test}
+      POSTGRES_USER: ${PG_USER:-partman}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-partman}
+    ports:
+      - "${PG_PORT:-55432}:5432"
+    tmpfs:
+      # Данные в RAM: быстро и изолированно, пропадают при `down`.
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-partman} -d ${PG_DB:-partman_test}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
